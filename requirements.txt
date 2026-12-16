@@ -1,0 +1,8 @@
+requests
+certifi
+icalendar
+recurring-ical-events
+beautifulsoup4
+openpyxl
+cryptography
+pillow

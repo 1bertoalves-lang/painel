@@ -1,0 +1,61 @@
+name: Painel
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # a cada 30 minutos
+  workflow_dispatch:          # botão "Run workflow"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: painel
+  cancel-in-progress: true
+
+jobs:
+  painel:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      TZ: America/Sao_Paulo
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar componentes
+        run: pip install -r requirements.txt
+
+      - name: Gerar painel criptografado
+        env:
+          PAINEL_INI: ${{ secrets.PAINEL_INI }}
+          PAINEL_FOTOS: ${{ secrets.PAINEL_FOTOS }}
+          PAINEL_SENHA: ${{ secrets.PAINEL_SENHA }}
+        run: python nuvem.py
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+      - name: Manter a rotina ligada (o GitHub pausa após 60 dias sem movimento)
+        run: |
+          if [ -z "$(git log -1 --since='20 days ago' --format=%H)" ]; then
+            date > .ultima-atividade
+            git config user.name "painel-bot"
+            git config user.email "painel-bot@users.noreply.github.com"
+            git add .ultima-atividade
+            git commit -m "manter rotina ligada"
+            git push
+          fi
