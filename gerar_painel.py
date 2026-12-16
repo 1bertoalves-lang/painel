@@ -1,3 +1,4 @@
+
 # -*- coding: utf-8 -*-
 """
 PAINEL DA FAMÍLIA — versão Windows 7 + Firefox

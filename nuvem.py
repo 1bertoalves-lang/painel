@@ -1,0 +1,182 @@
+# -*- coding: utf-8 -*-
+"""
+PAINEL DA FAMÍLIA — versão na nuvem (GitHub)
+
+Roda no GitHub a cada 30 minutos:
+  1. recria o painel.ini e as fotos a partir dos "segredos" do GitHub;
+  2. gera o painel (parede) e a versão de celular;
+  3. coloca as fotos dentro das páginas;
+  4. CRIPTOGRAFA tudo com a senha da família (AES-256-GCM, chave PBKDF2);
+  5. grava  site/index.html : uma tela de senha que abre o painel certo
+     (celular ou tela grande) depois de digitar a senha.
+
+Segredos usados (Settings > Secrets and variables > Actions):
+  PAINEL_INI    conteúdo do painel.ini
+  PAINEL_FOTOS  fotos (texto gerado pelo preparar_nuvem.command)
+  PAINEL_SENHA  senha da família
+"""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import sys
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+PASTA = os.path.dirname(os.path.abspath(__file__))
+SITE = os.path.join(PASTA, "site")
+ITERACOES = 250000
+
+
+def preparar():
+    ini = os.environ.get("PAINEL_INI", "")
+    if not ini.strip():
+        sys.exit("Falta o segredo PAINEL_INI")
+    with open(os.path.join(PASTA, "painel.ini"), "w", encoding="utf-8") as f:
+        f.write(ini)
+    fotos = os.environ.get("PAINEL_FOTOS", "").strip()
+    os.makedirs(os.path.join(PASTA, "fotos"), exist_ok=True)
+    if fotos:
+        try:
+            mapa = json.loads(fotos)
+        except ValueError:
+            mapa = json.loads(base64.b64decode(fotos))
+        for nome, b64 in mapa.items():
+            nome = os.path.basename(nome)
+            with open(os.path.join(PASTA, "fotos", nome), "wb") as f:
+                f.write(base64.b64decode(b64))
+
+
+def embutir_fotos(texto):
+    def troca(m):
+        caminho = os.path.join(PASTA, "fotos", os.path.basename(m.group(1)))
+        if not os.path.exists(caminho):
+            return m.group(0)
+        tipo = "png" if caminho.lower().endswith(".png") else "jpeg"
+        with open(caminho, "rb") as f:
+            dados = base64.b64encode(f.read()).decode()
+        return 'src="data:image/%s;base64,%s"' % (tipo, dados)
+    return re.sub(r'src="fotos/([^"]+)"', troca, texto)
+
+
+def cifrar(chave, texto):
+    nonce = os.urandom(12)
+    dados = AESGCM(chave).encrypt(nonce, texto.encode("utf-8"), None)
+    return base64.b64encode(nonce + dados).decode()
+
+
+CARREGADOR = r"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Família">
+<meta name="theme-color" content="#1d2733">
+<meta name="robots" content="noindex,nofollow">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icone.png">
+<title>Painel da Família</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+ background:#1d2733;font:17px -apple-system,"Segoe UI",Roboto,Arial,sans-serif;color:#fff}
+form{width:min(340px,86vw);text-align:center}
+h1{font-size:24px;margin:0 0 6px}p{opacity:.75;margin:0 0 22px}
+input{width:100%;box-sizing:border-box;font-size:18px;padding:14px;border-radius:10px;border:0;margin-bottom:12px}
+button{width:100%;font-size:18px;font-weight:600;padding:14px;border-radius:10px;border:0;background:#f0b429;color:#1d2733}
+#erro{color:#ff8a80;min-height:22px;margin-top:10px}
+#carregando{display:none}
+</style></head><body>
+<form id="f"><div id="carregando">Abrindo…</div>
+<div id="pedir"><h1>🏠 Painel da Família</h1><p>Digite a senha da família</p>
+<input id="s" type="password" autocomplete="current-password" placeholder="Senha" autofocus>
+<button>Entrar</button><div id="erro"></div></div></form>
+<script>
+var SAL="__SAL__", ITER=__ITER__, GRANDE="__GRANDE__", CELULAR="__CELULAR__";
+function b64(s){var b=atob(s),u=new Uint8Array(b.length);for(var i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u;}
+function ub64(u){var s="";for(var i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return btoa(s);}
+function celular(){return Math.min(screen.width,screen.height)<700;}
+function abrir(chave){
+  var pacote=b64(celular()?CELULAR:GRANDE);
+  return crypto.subtle.decrypt({name:"AES-GCM",iv:pacote.slice(0,12)},chave,pacote.slice(12)).then(function(d){
+    var html=new TextDecoder().decode(d);
+    document.open();document.write(html);document.close();});
+}
+function chaveDaSenha(senha){
+  return crypto.subtle.importKey("raw",new TextEncoder().encode(senha),"PBKDF2",false,["deriveBits"]).then(function(k){
+    return crypto.subtle.deriveBits({name:"PBKDF2",salt:b64(SAL),iterations:ITER,hash:"SHA-256"},k,256);});
+}
+function importar(bits){return crypto.subtle.importKey("raw",bits,"AES-GCM",false,["decrypt"]);}
+function mostrarPedido(msg){document.getElementById("carregando").style.display="none";
+  document.getElementById("pedir").style.display="block";document.getElementById("erro").textContent=msg||"";}
+var guardada=null;try{guardada=localStorage.getItem("painel-chave");}catch(e){}
+if(guardada){document.getElementById("pedir").style.display="none";document.getElementById("carregando").style.display="block";
+  importar(b64(guardada)).then(abrir).catch(function(){try{localStorage.removeItem("painel-chave");}catch(e){}mostrarPedido("A senha mudou. Digite a nova senha.");});}
+document.getElementById("f").onsubmit=function(ev){ev.preventDefault();
+  var senha=document.getElementById("s").value;if(!senha)return;
+  document.getElementById("erro").textContent="Conferindo…";
+  chaveDaSenha(senha).then(function(bits){
+    return importar(bits).then(function(k){return abrir(k).then(function(){
+      try{localStorage.setItem("painel-chave",ub64(new Uint8Array(bits)));}catch(e){}});});
+  }).catch(function(){mostrarPedido("Senha incorreta.");});
+};
+</script></body></html>"""
+
+
+def icone():
+    """Ícone simples (casinha) em PNG para a tela inicial."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    im = Image.new("RGB", (512, 512), (29, 39, 51))
+    d = ImageDraw.Draw(im)
+    d.polygon([(256, 96), (96, 240), (416, 240)], fill=(240, 180, 41))
+    d.rectangle([136, 240, 376, 416], fill=(240, 180, 41))
+    d.rectangle([226, 310, 286, 416], fill=(29, 39, 51))
+    caminho = os.path.join(SITE, "icone.png")
+    im.save(caminho)
+    return caminho
+
+
+def main():
+    senha = os.environ.get("PAINEL_SENHA", "")
+    if len(senha) < 10:
+        sys.exit("O segredo PAINEL_SENHA precisa ter pelo menos 10 caracteres")
+    preparar()
+
+    sys.path.insert(0, PASTA)
+    import gerar_painel
+    gerar_painel.main()
+
+    with open(os.path.join(PASTA, "painel.html"), encoding="utf-8") as f:
+        grande = embutir_fotos(f.read())
+    with open(os.path.join(PASTA, "celular.html"), encoding="utf-8") as f:
+        cel = embutir_fotos(f.read())
+    # na nuvem a tela grande não precisa esconder o cursor
+    grande = grande.replace("cursor:none", "cursor:default")
+
+    repo = os.environ.get("GITHUB_REPOSITORY", "painel-familia")
+    sal = hashlib.sha256(("painel-familia|" + repo).encode()).digest()[:16]
+    chave = hashlib.pbkdf2_hmac("sha256", senha.encode("utf-8"), sal, ITERACOES, 32)
+
+    os.makedirs(SITE, exist_ok=True)
+    pagina = (CARREGADOR.replace("__SAL__", base64.b64encode(sal).decode())
+              .replace("__ITER__", str(ITERACOES))
+              .replace("__GRANDE__", cifrar(chave, grande))
+              .replace("__CELULAR__", cifrar(chave, cel)))
+    with open(os.path.join(SITE, "index.html"), "w", encoding="utf-8") as f:
+        f.write(pagina)
+    with open(os.path.join(SITE, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump({"name": "Painel da Família", "short_name": "Família", "start_url": ".",
+                   "display": "standalone", "background_color": "#1d2733", "theme_color": "#1d2733",
+                   "icons": [{"src": "icone.png", "sizes": "512x512", "type": "image/png"}]}, f)
+    icone()
+    with open(os.path.join(SITE, "robots.txt"), "w") as f:
+        f.write("User-agent: *\nDisallow: /\n")
+    print("Painel gerado e criptografado em site/index.html")
+
+
+if __name__ == "__main__":
+    main()
