@@ -38,6 +38,7 @@ jobs:
           PAINEL_INI: ${{ secrets.PAINEL_INI }}
           PAINEL_FOTOS: ${{ secrets.PAINEL_FOTOS }}
           PAINEL_SENHA: ${{ secrets.PAINEL_SENHA }}
+          PAINEL_SENHA_AGENDA: ${{ secrets.PAINEL_SENHA_AGENDA }}
         run: python nuvem.py
 
       - uses: actions/configure-pages@v5
