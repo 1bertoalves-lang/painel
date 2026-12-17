@@ -1,4 +1,3 @@
-
 # -*- coding: utf-8 -*-
 """
 PAINEL DA FAMÍLIA — versão Windows 7 + Firefox
@@ -699,7 +698,62 @@ def _ler_planner(ws, mostrar_valores, categorias_conhecidas):
     return {"ano": ano, "mes": mes, "dias": dias}
 
 
-def ler_planilha_familia(url, aba_dia, aba_mes, mostrar_valores=True):
+PERIODOS = [("manha", "Manhã", "☀️"), ("tarde", "Tarde", "🍴"), ("noite", "Noite", "🌙")]
+
+
+def _ler_remedios(ws):
+    """Aba MEDICAMENTOS: Criança | Período | Horário | Remédio | Dose | Médico |
+    Próx. consulta | Até | Observação.  Linhas com "Até" vencido são ignoradas."""
+    linhas = [list(l) for l in ws.iter_rows(values_only=True)]
+    linhas = [l for l in linhas if any(v not in (None, "") for v in l)]
+    if not linhas:
+        return []
+    i_cab, cab = _cabecalho(linhas)
+    col = {
+        "crianca": _achar_coluna(cab, ("crianca", "filho", "nome", "quem")),
+        "periodo": _achar_coluna(cab, ("periodo", "turno")),
+        "hora": _achar_coluna(cab, ("horario", "hora")),
+        "remedio": _achar_coluna(cab, ("remedio", "medicamento", "medicacao")),
+        "dose": _achar_coluna(cab, ("dose", "dosagem", "quantidade")),
+        "medico": _achar_coluna(cab, ("medico", "medica", "doutor")),
+        "consulta": _achar_coluna(cab, ("prox", "proxima consulta", "consulta", "retorno")),
+        "ate": _achar_coluna(cab, ("ate", "fim", "termino", "validade")),
+        "obs": _achar_coluna(cab, ("observacao", "obs", "observacoes")),
+    }
+    hoje = date.today()
+    saida = []
+    for l in linhas[i_cab + 1:]:
+        def pega(k):
+            c = col[k]
+            return l[c] if c is not None and c < len(l) and l[c] is not None else ""
+        crianca, remedio = _texto(pega("crianca")), _texto(pega("remedio"))
+        if not crianca:
+            continue
+        ate = _para_data(pega("ate")) if pega("ate") != "" else None
+        if ate and ate < hoje:
+            continue
+        hora = _para_hora(pega("hora"))
+        per = _sem_acento(pega("periodo"))
+        if per.startswith("man"):
+            per = "manha"
+        elif per.startswith(("tar", "alm")):
+            per = "tarde"
+        elif per.startswith(("noi", "jan", "dorm")):
+            per = "noite"
+        elif hora:
+            h = int(hora[:2])
+            per = "manha" if h < 12 else ("tarde" if h < 18 else "noite")
+        else:
+            per = "manha"
+        consulta = _para_data(pega("consulta")) if pega("consulta") != "" else None
+        saida.append({"crianca": crianca, "periodo": per, "hora": hora, "remedio": remedio,
+                      "dose": _texto(pega("dose")), "medico": _texto(pega("medico")),
+                      "consulta": consulta.isoformat() if consulta else "",
+                      "ate": ate.isoformat() if ate else "", "obs": _texto(pega("obs"))})
+    return saida
+
+
+def ler_planilha_familia(url, aba_dia, aba_mes, mostrar_valores=True, aba_rem="MEDICAMENTOS"):
     import io
     import openpyxl
     conteudo = baixar_bytes_planilha(url)
@@ -718,7 +772,11 @@ def ler_planilha_familia(url, aba_dia, aba_mes, mostrar_valores=True):
         for e in lista:
             if not e["categoria"]:
                 e["categoria"] = cat_por_item.get(_sem_acento(e["titulo"]), "")
-    return {"resumo": resumo, "data_resumo": data_ref, "planner": planner}
+    try:
+        remedios = _ler_remedios(_aba(wb, aba_rem))
+    except RuntimeError:
+        remedios = []          # aba ainda não criada
+    return {"resumo": resumo, "data_resumo": data_ref, "planner": planner, "remedios": remedios}
 
 
 def testar_familia(url, aba_dia, aba_mes):
@@ -899,6 +957,22 @@ def _foto(nome, cor, esc, classe="foto"):
         classe, esc(cor), esc(cor), esc(nome[:1].upper()))
 
 
+def _grupos_remedios(ctx, padrao):
+    """[(nome_pessoa, cor, nome_na_planilha, [remédios])] na ordem das pessoas do painel."""
+    pessoas = [(n, nomes, c) for n, nomes, c in ctx["cores"]["pessoas"]]
+    grupos = {}
+    for r in ctx.get("remedios") or []:
+        chave, cor = r["crianca"], padrao
+        for n, nomes, c in pessoas:
+            if any(_tem_nome(r["crianca"], x) for x in nomes):
+                chave, cor = n, c
+                break
+        g = grupos.setdefault(chave, {"cor": cor, "nome": r["crianca"], "itens": []})
+        g["itens"].append(r)
+    ordem = [n for n, _, _ in pessoas if n in grupos] + [k for k in grupos if k not in [p[0] for p in pessoas]]
+    return [(k, grupos[k]["cor"], grupos[k]["nome"], grupos[k]["itens"]) for k in ordem]
+
+
 def montar_html(cfg, ctx):
     esc = html.escape
     hoje = date.today()
@@ -1043,6 +1117,42 @@ def montar_html(cfg, ctx):
                 k, esc(cor), _foto(nome, cor, esc, "foto grande"), esc("Colégio · " + esc_dados.get("nome_completo", nome)),
                 esc(esc_dados.get("turma", "")), lista_aulas, bloco_ev))
 
+    # ---------- telas de REMÉDIOS (uma por criança)
+    telas_rem, rot_rem = [], []
+    for k, (nome, cor, nome_plan, itens) in enumerate(_grupos_remedios(ctx, padrao)):
+        medico = next((i["medico"] for i in itens if i["medico"]), "")
+        consulta = next((i["consulta"] for i in itens if i["consulta"]), "")
+        chips = ""
+        if medico:
+            chips += '<span class="rchip">👩‍⚕️ %s</span>' % esc(medico)
+        if consulta:
+            dc = date.fromisoformat(consulta)
+            chips += '<span class="rchip">📅 Próxima consulta: %02d/%02d/%d</span>' % (dc.day, dc.month, dc.year)
+        blocos = []
+        for chave, rotulo, icone in PERIODOS:
+            doses = sorted([i for i in itens if i["periodo"] == chave], key=lambda i: i["hora"] or "99")
+            linhas = "".join(
+                '<div class="rit"><b>%s</b><span class="rn">%s</span><span class="rd">%s</span></div>' % (
+                    esc(i["hora"] or ""), esc(i["remedio"]), esc(i["dose"])) for i in doses
+            ) or '<div class="livre">Nada neste período</div>'
+            blocos.append('<div class="rper"><div class="rcab" style="background:%s"><span>%s</span>%s</div>'
+                          '<div class="rcorpo">%s</div></div>' % (esc(cor), icone, esc(rotulo), linhas))
+        obs = []
+        for i in itens:
+            if i["obs"]:
+                obs.append("%s: %s" % (i["remedio"], i["obs"]) if i["remedio"] else i["obs"])
+            if i["ate"]:
+                da = date.fromisoformat(i["ate"])
+                obs.append("%s até %02d/%02d" % (i["remedio"], da.day, da.month))
+        bloco_obs = ('<div class="robs"><b>📝 Observações</b> %s</div>' % esc(" · ".join(obs))) if obs else ""
+        telas_rem.append(
+            ('<section class="tela" id="t-rem%d"><div class="ecab" style="border-color:%s">%s'
+             '<div><div class="enome">Remédios · %s</div><div class="rchips">%s</div></div></div>'
+             '<div class="rgrade">%s</div>%s</section>') % (
+                k, esc(cor), _foto(nome, cor, esc, "foto grande"), esc(nome_plan), chips,
+                "".join(blocos), bloco_obs))
+        rot_rem.append("Remédios " + nome)
+
     # ---------- legenda e rodapé
     itens_leg = [(nome, cor) for nome, _, cor in cores["pessoas"]]
     if cores["fin_cor"]:
@@ -1052,15 +1162,16 @@ def montar_html(cfg, ctx):
     legenda = "".join('<span><i style="background:%s"></i>%s</span>' % (esc(c), esc(n)) for n, c in itens_leg)
     aviso = ('<div class="aviso">⚠ %s</div>' % esc(" · ".join(ctx["avisos"]))) if ctx["avisos"] else ""
 
-    ids = ["t-dia", "t-pessoas", "t-mes"] + ["t-esc%d" % k for k in range(len(telas_escola))]
-    rotulos = ["Hoje", "Integrantes", "Mês"] + [e["nome"] for e in ctx.get("escolas", [])]
+    ids = (["t-dia", "t-pessoas", "t-mes"] + ["t-esc%d" % k for k in range(len(telas_escola))]
+           + ["t-rem%d" % k for k in range(len(telas_rem))])
+    rotulos = ["Hoje", "Integrantes", "Mês"] + [e["nome"] for e in ctx.get("escolas", [])] + rot_rem
     manchetes_js = json.dumps(ctx["noticias"], ensure_ascii=False).replace("</", "<\\/")
     return PAGINA % {
         "clima": _bloco_clima(cfg, ctx["tempo"], esc), "dia": tela_dia, "mes": tela_mes,
         "legenda": legenda, "aviso": aviso, "manchetes": manchetes_js,
         "atualizado": datetime.now().strftime("%H:%M"),
         "troca": max(5, cfg.getint("planilha_familia", "troca_segundos", fallback=20)),
-        "telas": tela_dia + tela_pessoas + tela_mes + "".join(telas_escola),
+        "telas": tela_dia + tela_pessoas + tela_mes + "".join(telas_escola) + "".join(telas_rem),
         "ids": json.dumps(ids),
         "pontos": "".join('<span id="p%d">%s</span>' % (k, esc(n)) for k, n in enumerate(rotulos)),
     }
@@ -1159,6 +1270,18 @@ section[id^="t-esc"]{flex-direction:column}
 .semgap .it>*+*,.semgap .mi>*+*,.semgap .aula>*+*,.semgap .eesc>*+*,.semgap .agora>*+*,
 .semgap .prev>*+*,.semgap .clima>*+*,.semgap .ecab>*+*{margin-left:.8vw}
 .semgap body>*+*{margin-top:1vh}
+/* remédios */
+section[id^="t-rem"]{flex-direction:column}
+.rchips{margin-top:.6vh}.rchip{display:inline-block;font-size:2vh;background:#f1f4f7;border-radius:2vh;padding:.3vh 1vw;margin-right:.6vw}
+.rgrade{flex:1;display:flex;gap:1vw;min-height:0}
+.semgap .rgrade>*+*{margin-left:1vw}
+.rper{flex:1;background:#fff;border:1px solid #e1e6eb;border-radius:1vh;overflow:hidden;display:flex;flex-direction:column}
+.rcab{color:#fff;font-size:3vh;font-weight:700;padding:1.2vh 1.2vw}
+.rcab span{margin-right:.8vw}
+.rcorpo{padding:1.2vh 1.2vw;overflow:hidden}
+.rit{display:flex;align-items:baseline;font-size:2.6vh;padding:1vh 0;border-bottom:1px solid #eef1f4}
+.rit b{min-width:7vw}.rit .rn{flex:1;font-weight:600}.rit .rd{color:#33414f;margin-left:1vw}
+.robs{background:#fff;border:1px solid #e1e6eb;border-radius:1vh;padding:1.2vh 1.2vw;font-size:2.1vh}
 /* rodapé */
 .rodape{display:flex;justify-content:space-between;align-items:center;font-size:1.8vh;color:#5f6c7b;gap:1vw}
 .rodape .leg span{margin-right:1.1vw}
@@ -1328,8 +1451,35 @@ def montar_celular(cfg, ctx):
         clima_txt = '%s %d° <small>%s</small>' % (ic, t["temp"], esc(desc))
     noticias = "".join('<li><b>%s</b> %s</li>' % (esc(n[0]), esc(n[1])) for n in ctx["noticias"][:12])
 
+    # REMÉDIOS
+    blocos = []
+    for nome, cor, nome_plan, itens in _grupos_remedios(ctx, padrao):
+        medico = next((i["medico"] for i in itens if i["medico"]), "")
+        consulta = next((i["consulta"] for i in itens if i["consulta"]), "")
+        info = esc(medico)
+        if consulta:
+            dc = date.fromisoformat(consulta)
+            info += (" · " if info else "") + "consulta %02d/%02d" % (dc.day, dc.month)
+        corpo = ""
+        for chave, rotulo, icone in PERIODOS:
+            doses = sorted([i for i in itens if i["periodo"] == chave], key=lambda i: i["hora"] or "99")
+            if not doses:
+                continue
+            corpo += '<h4>%s %s</h4>' % (icone, esc(rotulo))
+            corpo += "".join('<div class="it" style="border-color:%s;background:%s22"><span class="h">%s</span>'
+                             '<span class="t">%s</span><span class="c">%s</span></div>' % (
+                                 esc(cor), esc(cor), esc(i["hora"]), esc(i["remedio"]), esc(i["dose"])) for i in doses)
+        obs = [("%s: %s" % (i["remedio"], i["obs"])) for i in itens if i["obs"]]
+        if obs:
+            corpo += '<p class="livre">📝 %s</p>' % esc(" · ".join(obs))
+        blocos.append('<div class="pc" style="border-color:%s"><div class="pcab">%s<b>%s</b><small>%s</small></div>%s</div>' % (
+            esc(cor), _foto(nome, cor, esc), esc(nome_plan), info, corpo))
+    aba_rem = "".join(blocos)
+
     abas = [("hoje", "Hoje", aba_hoje), ("pessoas", "Pessoas", aba_pessoas), ("prox", "Próximos", aba_prox),
             ("mes", "Mês", aba_mes)]
+    if aba_rem:
+        abas.append(("rem", "Remédios", aba_rem))
     if ctx.get("escolas"):
         abas.append(("colegio", "Colégio", aba_colegio))
     if noticias:
@@ -1413,7 +1563,8 @@ setInterval(talvez,60000);
 
 
 # ---------------------------------------------------------------- principal
-def main():
+def main(sem_financeiro=False):
+    """sem_financeiro=True gera a versão "só agenda": sem contas, valores nem totais."""
     cfg = ler_ini()
     cache = ler_cache()
     avisos = []
@@ -1462,6 +1613,7 @@ def main():
 
     # planilha da família (RESUMO = dia, PLANNER MENSAL = mês)
     dias, mes_dias = {}, {}
+    remedios = []
     mes_ano, mes_mes = hoje.year, hoje.month
     if cfg.has_section("planilha_familia") and cfg.get("planilha_familia", "url", fallback="").strip():
         pf = cfg["planilha_familia"]
@@ -1469,9 +1621,11 @@ def main():
         mostrar = not pf.get("mostrar_valores", "sim").strip().lower().startswith("n")
         fam = atualizar(cache, "planilha_familia", "planilha",
                         lambda: ler_planilha_familia(url_f, pf.get("aba_dia", "RESUMO"),
-                                                     pf.get("aba_mes", "PLANNER MENSAL"), mostrar),
+                                                     pf.get("aba_mes", "PLANNER MENSAL"), mostrar,
+                                                     pf.get("aba_remedios", "MEDICAMENTOS")),
                         avisos, "Planilha da família")
         if fam:
+            remedios = fam.get("remedios", [])
             p = fam["planner"]
             mes_ano, mes_mes = p["ano"], p["mes"]
             for k, lista in p["dias"].items():
@@ -1528,9 +1682,28 @@ def main():
             escolas.append({"nome": nome_c, "nome_completo": cfg.get(secao, "nome_completo", fallback=nome_c),
                             "turma": cfg.get(secao, "turma", fallback=""), "itens": dados_c.get("itens", [])})
 
+    if sem_financeiro:
+        def _e_financeiro(ev):
+            return bool(cores.get("fin_cor")) and cor_do_evento(ev, {"nome": ev.get("_agenda", ""),
+                                                                    "cor": ev.get("_cor", cor_familia)}, cores) == cores["fin_cor"]
+
+        def _limpa(mapa):
+            novo = {}
+            for k, lista in mapa.items():
+                fica = [dict(e, valor="") for e in lista if not _e_financeiro(e)]
+                if fica:
+                    novo[k] = fica
+            return novo
+        dias, mes_dias = _limpa(dias), _limpa(mes_dias)
+        if recados:
+            recados = [r for r in recados if not _e_financeiro({"titulo": " ".join(r)})]
+        cores = dict(cores, fin_cor=None)     # some da legenda e da coluna "Contas"
+        if cfg.get("planilha_familia", "remedios_na_agenda", fallback="sim").strip().lower().startswith("n"):
+            remedios = []
+
     ctx = {"cores": cores, "cor_familia": cor_familia, "dias": dias, "mes_dias": mes_dias,
            "mes_ano": mes_ano, "mes_mes": mes_mes, "recados": recados, "noticias": noticias,
-           "tempo": tempo, "escolas": escolas, "avisos": [a if a.startswith("RESUMO") else "sem atualizar: " + a for a in avisos]}
+           "tempo": tempo, "escolas": escolas, "remedios": remedios, "avisos": [a if a.startswith("RESUMO") else "sem atualizar: " + a for a in avisos]}
     gravar_atomico(ARQ_HTML, montar_html(cfg, ctx))
     gravar_atomico(ARQ_CEL, montar_celular(cfg, ctx))
     gravar_atomico(ARQ_CACHE, json.dumps(cache, ensure_ascii=False))

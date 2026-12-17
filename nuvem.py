@@ -13,7 +13,8 @@ Roda no GitHub a cada 30 minutos:
 Segredos usados (Settings > Secrets and variables > Actions):
   PAINEL_INI    conteúdo do painel.ini
   PAINEL_FOTOS  fotos (texto gerado pelo preparar_nuvem.command)
-  PAINEL_SENHA  senha da família
+  PAINEL_SENHA  senha da família (painel completo)
+  PAINEL_SENHA_AGENDA  senha da versão "só agenda", sem financeiro (opcional)
 """
 
 import base64
@@ -75,8 +76,8 @@ CARREGADOR = r"""<!DOCTYPE html>
 <meta name="apple-mobile-web-app-title" content="Família">
 <meta name="theme-color" content="#1d2733">
 <meta name="robots" content="noindex,nofollow">
-<link rel="manifest" href="manifest.json">
-<link rel="apple-touch-icon" href="icone.png">
+<link rel="manifest" href="/painel/manifest.json">
+<link rel="apple-touch-icon" href="/painel/icone.png">
 <title>Painel da Família</title>
 <style>
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
@@ -100,8 +101,17 @@ function celular(){return Math.min(screen.width,screen.height)<700;}
 function abrir(chave){
   var pacote=b64(celular()?CELULAR:GRANDE);
   return crypto.subtle.decrypt({name:"AES-GCM",iv:pacote.slice(0,12)},chave,pacote.slice(12)).then(function(d){
-    var html=new TextDecoder().decode(d);
-    document.open();document.write(html);document.close();});
+    trocar(new TextDecoder().decode(d));});
+}
+// Troca a página inteira pelo painel (sem document.write, que falha em alguns Chrome)
+function trocar(html){
+  var novo=new DOMParser().parseFromString(html,"text/html");
+  var raiz=document.importNode(novo.documentElement,true);
+  document.replaceChild(raiz,document.documentElement);
+  var ss=raiz.getElementsByTagName("script"),lista=[];
+  for(var i=0;i<ss.length;i++)lista.push(ss[i]);
+  for(var j=0;j<lista.length;j++){var n=document.createElement("script");n.text=lista[j].text;
+    lista[j].parentNode.replaceChild(n,lista[j]);}
 }
 function chaveDaSenha(senha){
   return crypto.subtle.importKey("raw",new TextEncoder().encode(senha),"PBKDF2",false,["deriveBits"]).then(function(k){
@@ -140,34 +150,51 @@ def icone():
     return caminho
 
 
+def publicar(pasta, senha, grande, cel, rotulo):
+    repo = os.environ.get("GITHUB_REPOSITORY", "painel-familia")
+    base = "painel-familia|" + repo + ("" if rotulo == "completo" else "|" + rotulo)
+    sal = hashlib.sha256(base.encode()).digest()[:16]
+    chave = hashlib.pbkdf2_hmac("sha256", senha.encode("utf-8"), sal, ITERACOES, 32)
+    os.makedirs(pasta, exist_ok=True)
+    pagina = (CARREGADOR.replace("__SAL__", base64.b64encode(sal).decode())
+              .replace("__ITER__", str(ITERACOES))
+              .replace("__GRANDE__", cifrar(chave, grande))
+              .replace("__CELULAR__", cifrar(chave, cel))
+              .replace('"painel-chave"', '"painel-chave"' if rotulo == "completo" else '"painel-chave-%s"' % rotulo))
+    with open(os.path.join(pasta, "index.html"), "w", encoding="utf-8") as f:
+        f.write(pagina)
+
+
+def gerar(sem_financeiro):
+    import gerar_painel
+    gerar_painel.main(sem_financeiro=sem_financeiro)
+    with open(os.path.join(PASTA, "painel.html"), encoding="utf-8") as f:
+        grande = embutir_fotos(f.read()).replace("cursor:none", "cursor:default")
+    with open(os.path.join(PASTA, "celular.html"), encoding="utf-8") as f:
+        cel = embutir_fotos(f.read())
+    return grande, cel
+
+
 def main():
     senha = os.environ.get("PAINEL_SENHA", "")
     if len(senha) < 10:
         sys.exit("O segredo PAINEL_SENHA precisa ter pelo menos 10 caracteres")
     preparar()
-
     sys.path.insert(0, PASTA)
-    import gerar_painel
-    gerar_painel.main()
 
-    with open(os.path.join(PASTA, "painel.html"), encoding="utf-8") as f:
-        grande = embutir_fotos(f.read())
-    with open(os.path.join(PASTA, "celular.html"), encoding="utf-8") as f:
-        cel = embutir_fotos(f.read())
-    # na nuvem a tela grande não precisa esconder o cursor
-    grande = grande.replace("cursor:none", "cursor:default")
+    # 1) painel completo (com financeiro)  ->  /painel/
+    grande, cel = gerar(False)
+    publicar(SITE, senha, grande, cel, "completo")
 
-    repo = os.environ.get("GITHUB_REPOSITORY", "painel-familia")
-    sal = hashlib.sha256(("painel-familia|" + repo).encode()).digest()[:16]
-    chave = hashlib.pbkdf2_hmac("sha256", senha.encode("utf-8"), sal, ITERACOES, 32)
+    # 2) só agenda, sem nada financeiro  ->  /painel/agenda/   (senha própria)
+    senha_agenda = os.environ.get("PAINEL_SENHA_AGENDA", "")
+    if len(senha_agenda) >= 6:
+        grande, cel = gerar(True)
+        publicar(os.path.join(SITE, "agenda"), senha_agenda, grande, cel, "agenda")
+        print("Versão só agenda publicada em /agenda/")
+    else:
+        print("Sem PAINEL_SENHA_AGENDA: versão só agenda não publicada")
 
-    os.makedirs(SITE, exist_ok=True)
-    pagina = (CARREGADOR.replace("__SAL__", base64.b64encode(sal).decode())
-              .replace("__ITER__", str(ITERACOES))
-              .replace("__GRANDE__", cifrar(chave, grande))
-              .replace("__CELULAR__", cifrar(chave, cel)))
-    with open(os.path.join(SITE, "index.html"), "w", encoding="utf-8") as f:
-        f.write(pagina)
     with open(os.path.join(SITE, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump({"name": "Painel da Família", "short_name": "Família", "start_url": ".",
                    "display": "standalone", "background_color": "#1d2733", "theme_color": "#1d2733",
@@ -175,7 +202,7 @@ def main():
     icone()
     with open(os.path.join(SITE, "robots.txt"), "w") as f:
         f.write("User-agent: *\nDisallow: /\n")
-    print("Painel gerado e criptografado em site/index.html")
+    print("Painel gerado e criptografado em site/")
 
 
 if __name__ == "__main__":
