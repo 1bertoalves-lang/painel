@@ -177,34 +177,68 @@ def _listar_onedrive(url, s):
     except Exception as e:  # noqa
         erros.append("api antiga: %s" % e)
 
-    # 2) acesso anônimo do site do OneDrive
+    # 2) acesso anônimo do site do OneDrive ("badger"): tenta várias formas
     try:
         t = s.post("https://api-badgerp.svc.ms/v1.0/token", timeout=30,
                    json={"appId": "5cbed6ac-a083-4e14-b191-b4ba07653de2"})
         t.raise_for_status()
-        cab = {"Authorization": "Badger " + t.json()["token"], "Prefer": "autoredeem"}
-        api = "https://my.microsoftpersonalcontent.com/_api/v2.0"
-        r = s.get(api + "/shares/u!%s/driveitem?$expand=children($top=200)" % b64, headers=cab, timeout=60)
-        r.raise_for_status()
-        pasta = r.json()
-        itens = list(pasta.get("children", []))
-        prox = pasta.get("children@odata.nextLink")
-        while prox:
-            r = s.get(prox, headers=cab, timeout=60)
-            r.raise_for_status()
-            itens += r.json().get("value", [])
-            prox = r.json().get("@odata.nextLink")
-        saida = []
-        for i in itens:
-            link = i.get("@content.downloadUrl") or i.get("@microsoft.graph.downloadUrl")
-            drive = (i.get("parentReference") or {}).get("driveId") or (pasta.get("parentReference") or {}).get("driveId")
-            if link:
-                saida.append((i, link, {}))
-            elif drive:
-                saida.append((i, api + "/drives/%s/items/%s/content" % (drive, i["id"]), cab))
-        return saida
+        token = t.json()["token"]
     except Exception as e:  # noqa
-        erros.append("acesso anônimo: %s" % e)
+        erros.append("token anônimo: %s" % e)
+        raise RuntimeError(" | ".join(erros))
+    cab = {"Authorization": "Badger " + token, "Prefer": "autoredeem"}
+    api = "https://my.microsoftpersonalcontent.com/_api/v2.0"
+
+    # o link curto (1drv.ms) e o endereço para onde ele redireciona
+    codigos = [b64]
+    try:
+        r0 = s.get(url.strip(), allow_redirects=True, timeout=30)
+        for h in [x.headers.get("Location", "") for x in r0.history] + [r0.url]:
+            if h and h != url.strip():
+                c = base64.urlsafe_b64encode(h.encode()).decode().rstrip("=")
+                if c not in codigos:
+                    codigos.append(c)
+            from urllib.parse import urlparse, parse_qs, unquote
+            red = parse_qs(urlparse(h).query).get("redeem", [""])[0]
+            if red and red not in codigos:
+                codigos.append(red.rstrip("="))
+    except Exception as e:  # noqa
+        erros.append("redirecionamento: %s" % e)
+
+    caminhos = ["/shares/u!%s/driveitem/children?$top=200",
+                "/shares/u!%s/root/children?$top=200",
+                "/shares/u!%s/driveitem?$expand=children",
+                "/shares/u!%s/items/root/children"]
+    for cod in codigos:
+        for cam in caminhos:
+            u = api + cam % cod
+            try:
+                r = s.get(u, headers=cab, timeout=60)
+                if r.status_code != 200:
+                    erros.append("%s -> %d" % (cam.split("/", 3)[-1][:28], r.status_code))
+                    continue
+                j = r.json()
+                itens = list(j.get("value", j.get("children", [])))
+                prox = j.get("@odata.nextLink") or j.get("children@odata.nextLink")
+                while prox:
+                    r = s.get(prox, headers=cab, timeout=60)
+                    r.raise_for_status()
+                    itens += r.json().get("value", [])
+                    prox = r.json().get("@odata.nextLink")
+                print("  OneDrive: listagem obtida por %s" % cam.split("?")[0].replace("%s", "…"))
+                saida = []
+                for i in itens:
+                    link = i.get("@content.downloadUrl") or i.get("@microsoft.graph.downloadUrl")
+                    drive = (i.get("parentReference") or {}).get("driveId")
+                    if link:
+                        saida.append((i, link, {}))
+                    elif drive:
+                        saida.append((i, api + "/drives/%s/items/%s/content" % (drive, i["id"]), cab))
+                    else:
+                        saida.append((i, api + "/shares/u!%s/items/%s/content" % (cod, i["id"]), cab))
+                return saida
+            except Exception as e:  # noqa
+                erros.append(str(e)[:80])
     raise RuntimeError(" | ".join(erros))
 
 
