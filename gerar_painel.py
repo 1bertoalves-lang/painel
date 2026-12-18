@@ -1282,6 +1282,11 @@ section[id^="t-rem"]{flex-direction:column}
 .rit{display:flex;align-items:baseline;font-size:2.6vh;padding:1vh 0;border-bottom:1px solid #eef1f4}
 .rit b{min-width:7vw}.rit .rn{flex:1;font-weight:600}.rit .rd{color:#33414f;margin-left:1vw}
 .robs{background:#fff;border:1px solid #e1e6eb;border-radius:1vh;padding:1.2vh 1.2vw;font-size:2.1vh}
+/* álbum de fotos (tela cheia) */
+#t-foto{position:fixed;top:0;left:0;right:0;bottom:0;background:#000;z-index:50;opacity:0;visibility:hidden;transition:opacity 1s,visibility 1s}
+#t-foto.on{opacity:1;visibility:visible}
+#t-foto img{position:absolute;top:0;left:0;width:100%%;height:100%%;object-fit:contain;opacity:0;transition:opacity 1s}
+#t-foto img.on{opacity:1}
 /* rodapé */
 .rodape{display:flex;justify-content:space-between;align-items:center;font-size:1.8vh;color:#5f6c7b;gap:1vw}
 .rodape .leg span{margin-right:1.1vw}
@@ -1296,6 +1301,7 @@ section[id^="t-rem"]{flex-direction:column}
 </div>
 <div class="noticia" id="noticia"></div>
 <div class="palco">%(telas)s</div>
+<div id="t-foto"><img id="foto-a" alt=""><img id="foto-b" alt=""></div>
 <div class="rodape"><div class="leg">%(legenda)s</div>%(aviso)s
  <div><span id="off" style="display:none;color:#b86e00">⚠ sem conexão com o computador · </span><span class="pontos">%(pontos)s</span> · atualizado às %(atualizado)s</div></div>
 <script>
@@ -1314,11 +1320,32 @@ function proxima(){if(!N.length){el.style.display="none";return;}
  el.style.opacity=0;setTimeout(function(){var n=N[i%%N.length];
  el.innerHTML="<b>"+n[0]+"</b>"+n[1];el.style.opacity=1;i++;},600);}
 proxima();setInterval(proxima,12000);
-var telas=%(ids)s,t=0;
+var telas=%(ids)s,t=0,TROCA=%(troca)d;
 function mostra(){for(var k=0;k<telas.length;k++){
  document.getElementById(telas[k]).className="tela"+(k==t?" ativa":"");
  document.getElementById("p"+k).className=(k==t?"on":"");}}
-mostra();setInterval(function(){t=(t+1)%%telas.length;mostra();},%(troca)d*1000);
+// Álbum de fotos (só existe quando a página de senha entrega as fotos criptografadas)
+var ALBUM=window.__ALBUM||0,CHAVE=window.__CHAVE||null,ordem=[],pos=0,pronta=null,camada=0;
+function embaralha(){ordem=[];for(var k=0;k<ALBUM;k++)ordem.push(k);
+ for(var k=ordem.length-1;k>0;k--){var j=Math.floor(Math.random()*(k+1)),x=ordem[k];ordem[k]=ordem[j];ordem[j]=x;}pos=0;}
+function nome(n){return "album/"+("00"+n).slice(-3)+".bin";}
+function prepara(){if(!ALBUM||!CHAVE||!window.crypto||!crypto.subtle)return;
+ if(pos>=ordem.length)embaralha();var n=ordem[pos++];
+ var x=new XMLHttpRequest();x.open("GET",nome(n));x.responseType="arraybuffer";
+ x.onload=function(){if(x.status!=200)return;var u=new Uint8Array(x.response);
+  crypto.subtle.decrypt({name:"AES-GCM",iv:u.slice(0,12)},CHAVE,u.slice(12)).then(function(d){
+   if(pronta)URL.revokeObjectURL(pronta);pronta=URL.createObjectURL(new Blob([d],{type:"image/jpeg"}));});};
+ x.send();}
+function mostraFoto(){if(!pronta)return false;camada=1-camada;
+ var a=document.getElementById(camada?"foto-a":"foto-b"),b=document.getElementById(camada?"foto-b":"foto-a");
+ a.src=pronta;pronta=null;a.className="on";b.className="";document.getElementById("t-foto").className="on";return true;}
+function escondeFoto(){document.getElementById("t-foto").className="";}
+var emFoto=false;
+function passo(){
+ if(!emFoto&&ALBUM&&mostraFoto()){emFoto=true;prepara();setTimeout(passo,15000);return;}
+ emFoto=false;escondeFoto();t=(t+1)%%telas.length;mostra();setTimeout(passo,TROCA*1000);}
+if(ALBUM){embaralha();prepara();}
+mostra();setTimeout(passo,TROCA*1000);
 function off(){var a=document.getElementById("off");if(a)a.style.display="inline";setTimeout(recarrega,60000);}
 function recarrega(){
  if(location.protocol=="file:"){location.reload();return;}

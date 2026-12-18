@@ -6,3 +6,4 @@ beautifulsoup4
 openpyxl
 cryptography
 pillow
+pillow-heif

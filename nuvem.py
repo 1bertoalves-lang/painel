@@ -15,6 +15,7 @@ Segredos usados (Settings > Secrets and variables > Actions):
   PAINEL_FOTOS  fotos (texto gerado pelo preparar_nuvem.command)
   PAINEL_SENHA  senha da família (painel completo)
   PAINEL_SENHA_AGENDA  senha da versão "só agenda", sem financeiro (opcional)
+  PAINEL_ALBUM  link da pasta de fotos no OneDrive (só aparece na versão "só agenda")
 """
 
 import base64
@@ -94,12 +95,13 @@ button{width:100%;font-size:18px;font-weight:600;padding:14px;border-radius:10px
 <input id="s" type="password" autocomplete="current-password" placeholder="Senha" autofocus>
 <button>Entrar</button><div id="erro"></div></div></form>
 <script>
-var SAL="__SAL__", ITER=__ITER__, GRANDE="__GRANDE__", CELULAR="__CELULAR__";
+var SAL="__SAL__", ITER=__ITER__, GRANDE="__GRANDE__", CELULAR="__CELULAR__", ALBUM_N=__ALBUM__;
 function b64(s){var b=atob(s),u=new Uint8Array(b.length);for(var i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u;}
 function ub64(u){var s="";for(var i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return btoa(s);}
 function celular(){return Math.min(screen.width,screen.height)<700;}
 function abrir(chave){
-  var pacote=b64(celular()?CELULAR:GRANDE);
+  var cel=celular();var pacote=b64(cel?CELULAR:GRANDE);
+  if(!cel&&ALBUM_N){window.__CHAVE=chave;window.__ALBUM=ALBUM_N;}
   return crypto.subtle.decrypt({name:"AES-GCM",iv:pacote.slice(0,12)},chave,pacote.slice(12)).then(function(d){
     trocar(new TextDecoder().decode(d));});
 }
@@ -150,7 +152,52 @@ def icone():
     return caminho
 
 
-def publicar(pasta, senha, grande, cel, rotulo):
+MAX_FOTOS = 40
+EXT_IMG = (".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp")
+
+
+def baixar_album(url):
+    """Lista e baixa as fotos de uma PASTA compartilhada do OneDrive
+    ("Qualquer pessoa com o link pode ver"). Devolve até MAX_FOTOS fotos (bytes JPEG
+    já reduzidos para a tela), das mais recentes para as mais antigas."""
+    import io
+    import requests
+    from PIL import Image, ImageOps
+    try:
+        from pillow_heif import register_heif_opener
+        register_heif_opener()          # fotos .HEIC do iPhone
+    except ImportError:
+        pass
+    b64 = base64.urlsafe_b64encode(url.strip().encode()).decode().rstrip("=")
+    base = "https://api.onedrive.com/v1.0/shares/u!%s" % b64
+    s = requests.Session()
+    s.headers["User-Agent"] = "Mozilla/5.0 painel-familia"
+    itens, prox = [], base + "/root/children?$top=200"
+    while prox:
+        r = s.get(prox, timeout=60)
+        r.raise_for_status()
+        j = r.json()
+        itens += j.get("value", [])
+        prox = j.get("@odata.nextLink")
+    fotos = [i for i in itens if "file" in i and i.get("name", "").lower().endswith(EXT_IMG)]
+    fotos.sort(key=lambda i: i.get("lastModifiedDateTime", ""), reverse=True)
+    saida = []
+    for i in fotos[:MAX_FOTOS]:
+        link = i.get("@content.downloadUrl") or (base + "/items/%s/content" % i["id"])
+        try:
+            dados = s.get(link, timeout=120).content
+            im = ImageOps.exif_transpose(Image.open(io.BytesIO(dados))).convert("RGB")
+            im.thumbnail((1600, 1600))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=78, optimize=True)
+            saida.append(buf.getvalue())
+        except Exception as e:  # noqa
+            print("  foto ignorada (%s): %s" % (i.get("name"), e))
+    print("Álbum: %d foto(s) preparada(s) de %d encontrada(s)" % (len(saida), len(fotos)))
+    return saida
+
+
+def publicar(pasta, senha, grande, cel, rotulo, album=None):
     repo = os.environ.get("GITHUB_REPOSITORY", "painel-familia")
     base = "painel-familia|" + repo + ("" if rotulo == "completo" else "|" + rotulo)
     sal = hashlib.sha256(base.encode()).digest()[:16]
@@ -160,7 +207,15 @@ def publicar(pasta, senha, grande, cel, rotulo):
               .replace("__ITER__", str(ITERACOES))
               .replace("__GRANDE__", cifrar(chave, grande))
               .replace("__CELULAR__", cifrar(chave, cel))
-              .replace('"painel-chave"', '"painel-chave"' if rotulo == "completo" else '"painel-chave-%s"' % rotulo))
+              .replace('"painel-chave"', '"painel-chave"' if rotulo == "completo" else '"painel-chave-%s"' % rotulo)
+              .replace("__ALBUM__", str(len(album or []))))
+    if album:
+        destino = os.path.join(pasta, "album")
+        os.makedirs(destino, exist_ok=True)
+        for n, foto in enumerate(album):
+            nonce = os.urandom(12)
+            with open(os.path.join(destino, "%03d.bin" % n), "wb") as f:
+                f.write(nonce + AESGCM(chave).encrypt(nonce, foto, None))
     with open(os.path.join(pasta, "index.html"), "w", encoding="utf-8") as f:
         f.write(pagina)
 
@@ -190,7 +245,14 @@ def main():
     senha_agenda = os.environ.get("PAINEL_SENHA_AGENDA", "")
     if len(senha_agenda) >= 6:
         grande, cel = gerar(True)
-        publicar(os.path.join(SITE, "agenda"), senha_agenda, grande, cel, "agenda")
+        album = []
+        url_album = os.environ.get("PAINEL_ALBUM", "").strip()
+        if url_album:
+            try:
+                album = baixar_album(url_album)
+            except Exception as e:  # noqa
+                print("Álbum não carregado: %s" % e)
+        publicar(os.path.join(SITE, "agenda"), senha_agenda, grande, cel, "agenda", album)
         print("Versão só agenda publicada em /agenda/")
     else:
         print("Sem PAINEL_SENHA_AGENDA: versão só agenda não publicada")
