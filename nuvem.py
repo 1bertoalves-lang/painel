@@ -156,10 +156,62 @@ MAX_FOTOS = 40
 EXT_IMG = (".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp")
 
 
+def _listar_onedrive(url, s):
+    """Lista os arquivos de uma pasta compartilhada do OneDrive, sem login.
+    Tenta 2 caminhos: a API pública antiga e, se ela recusar (401), o acesso
+    anônimo usado pelo próprio site do OneDrive ("badger")."""
+    b64 = base64.urlsafe_b64encode(url.strip().encode()).decode().rstrip("=")
+    erros = []
+
+    # 1) API pública antiga
+    try:
+        base = "https://api.onedrive.com/v1.0/shares/u!%s" % b64
+        itens, prox = [], base + "/root/children?$top=200"
+        while prox:
+            r = s.get(prox, timeout=60)
+            r.raise_for_status()
+            j = r.json()
+            itens += j.get("value", [])
+            prox = j.get("@odata.nextLink")
+        return [(i, i.get("@content.downloadUrl") or base + "/items/%s/content" % i["id"], {}) for i in itens]
+    except Exception as e:  # noqa
+        erros.append("api antiga: %s" % e)
+
+    # 2) acesso anônimo do site do OneDrive
+    try:
+        t = s.post("https://api-badgerp.svc.ms/v1.0/token", timeout=30,
+                   json={"appId": "5cbed6ac-a083-4e14-b191-b4ba07653de2"})
+        t.raise_for_status()
+        cab = {"Authorization": "Badger " + t.json()["token"], "Prefer": "autoredeem"}
+        api = "https://my.microsoftpersonalcontent.com/_api/v2.0"
+        r = s.get(api + "/shares/u!%s/driveitem?$expand=children($top=200)" % b64, headers=cab, timeout=60)
+        r.raise_for_status()
+        pasta = r.json()
+        itens = list(pasta.get("children", []))
+        prox = pasta.get("children@odata.nextLink")
+        while prox:
+            r = s.get(prox, headers=cab, timeout=60)
+            r.raise_for_status()
+            itens += r.json().get("value", [])
+            prox = r.json().get("@odata.nextLink")
+        saida = []
+        for i in itens:
+            link = i.get("@content.downloadUrl") or i.get("@microsoft.graph.downloadUrl")
+            drive = (i.get("parentReference") or {}).get("driveId") or (pasta.get("parentReference") or {}).get("driveId")
+            if link:
+                saida.append((i, link, {}))
+            elif drive:
+                saida.append((i, api + "/drives/%s/items/%s/content" % (drive, i["id"]), cab))
+        return saida
+    except Exception as e:  # noqa
+        erros.append("acesso anônimo: %s" % e)
+    raise RuntimeError(" | ".join(erros))
+
+
 def baixar_album(url):
-    """Lista e baixa as fotos de uma PASTA compartilhada do OneDrive
-    ("Qualquer pessoa com o link pode ver"). Devolve até MAX_FOTOS fotos (bytes JPEG
-    já reduzidos para a tela), das mais recentes para as mais antigas."""
+    """Baixa as fotos de uma PASTA compartilhada do OneDrive ("Qualquer pessoa com
+    o link pode ver"). Devolve até MAX_FOTOS fotos (bytes JPEG já reduzidos para
+    a tela), das mais recentes para as mais antigas."""
     import io
     import requests
     from PIL import Image, ImageOps
@@ -168,31 +220,24 @@ def baixar_album(url):
         register_heif_opener()          # fotos .HEIC do iPhone
     except ImportError:
         pass
-    b64 = base64.urlsafe_b64encode(url.strip().encode()).decode().rstrip("=")
-    base = "https://api.onedrive.com/v1.0/shares/u!%s" % b64
     s = requests.Session()
-    s.headers["User-Agent"] = "Mozilla/5.0 painel-familia"
-    itens, prox = [], base + "/root/children?$top=200"
-    while prox:
-        r = s.get(prox, timeout=60)
-        r.raise_for_status()
-        j = r.json()
-        itens += j.get("value", [])
-        prox = j.get("@odata.nextLink")
-    fotos = [i for i in itens if "file" in i and i.get("name", "").lower().endswith(EXT_IMG)]
-    fotos.sort(key=lambda i: i.get("lastModifiedDateTime", ""), reverse=True)
+    s.headers["User-Agent"] = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                               "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36")
+    lista = _listar_onedrive(url, s)
+    fotos = [x for x in lista if "file" in x[0] and x[0].get("name", "").lower().endswith(EXT_IMG)]
+    fotos.sort(key=lambda x: x[0].get("lastModifiedDateTime", ""), reverse=True)
     saida = []
-    for i in fotos[:MAX_FOTOS]:
-        link = i.get("@content.downloadUrl") or (base + "/items/%s/content" % i["id"])
+    for item, link, cab in fotos[:MAX_FOTOS]:
         try:
-            dados = s.get(link, timeout=120).content
-            im = ImageOps.exif_transpose(Image.open(io.BytesIO(dados))).convert("RGB")
+            r = s.get(link, headers=cab, timeout=120)
+            r.raise_for_status()
+            im = ImageOps.exif_transpose(Image.open(io.BytesIO(r.content))).convert("RGB")
             im.thumbnail((1600, 1600))
             buf = io.BytesIO()
             im.save(buf, "JPEG", quality=78, optimize=True)
             saida.append(buf.getvalue())
         except Exception as e:  # noqa
-            print("  foto ignorada (%s): %s" % (i.get("name"), e))
+            print("  foto ignorada (%s): %s" % (item.get("name"), e))
     print("Álbum: %d foto(s) preparada(s) de %d encontrada(s)" % (len(saida), len(fotos)))
     return saida
 
